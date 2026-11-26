@@ -36,6 +36,8 @@ ORIGIN = f"http://{HOST}"
 PUBLIC_HOST = os.environ.get("SENTINEL_PUBLIC_HOST", "").strip()
 PUBLIC_ORIGIN = os.environ.get("SENTINEL_PUBLIC_ORIGIN", "").strip()
 ALLOW_PUBLIC = os.environ.get("SENTINEL_ALLOW_PUBLIC", "").strip().lower() in {"1", "true", "yes"}
+_local_only_env = os.environ.get("SENTINEL_LOCAL_ONLY", "").strip().lower()
+LOCAL_ONLY = ALLOW_PUBLIC if _local_only_env == "" else _local_only_env in {"1", "true", "yes"}
 ALLOWED_HOSTS = {HOST} | ({PUBLIC_HOST} if PUBLIC_HOST else set())
 ALLOWED_ORIGINS = {ORIGIN} | ({PUBLIC_ORIGIN} if PUBLIC_ORIGIN else set())
 TURN_BODY_LIMIT = 10 * 1024 * 1024
@@ -72,15 +74,16 @@ async def lifespan(app):
     data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     db_path = os.environ.get("SENTINEL_VISIT_DB") or data / "MushroomSentinel" / "visit-cards.sqlite3"
     app.state.cards = VisitStore(Path(db_path))
-    config = load_studio_config()
-    vision = VisionClient.from_env(config)
+    # 公网模式默认切断云端：不读取 .env 密钥，不创建视觉/DeepSeek 客户端。
+    config = {} if LOCAL_ONLY else load_studio_config()
+    vision = None if LOCAL_ONLY else VisionClient.from_env(config)
     flash = Provider("deepseek_flash", "deepseek-flash", vision.endpoint.removesuffix("/chat/completions"),
                      "deepseek-flash", vision.api_key, True) if vision else None
     app.state.gateway = Gateway(providers_from_env(config, vision_provider=flash))
     direct_api = {DEEPSEEK, DEEPSEEK + "/v1"}
     deepseek_key = (config.get("DEEPSEEK_API_KEY", "").strip()
                     if config.get("DEEPSEEK_BASE_URL", DEEPSEEK).strip().rstrip("/") in direct_api else "")
-    app.state.web = WebResearch(deepseek_key or (
+    app.state.web = WebResearch("" if LOCAL_ONLY else deepseek_key or (
         vision.api_key if vision and vision.endpoint in {
             base + "/chat/completions" for base in direct_api
         } else ""
@@ -155,6 +158,8 @@ def guide():
 
 @app.get("/api/models")
 def models():
+    if LOCAL_ONLY:
+        return [{"id": "local", "label": "本地规则", "location": "local", "accepts_photo": False}]
     return app.state.gateway.models(vision_available=app.state.vision is not None)
 
 
@@ -518,6 +523,8 @@ async def case_events(req, trace):
 @app.post("/api/turn")
 async def turn(req: Turn):
     # 只有已配置别名能路由。失效的选项回退到本地，仍先执行高危判断。
+    if LOCAL_ONLY:
+        req.model_provider = "local"
     if req.case_id in app.state.active:
         raise HTTPException(409, "此会话正在处理，请稍后重试")
 
